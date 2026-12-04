@@ -21,27 +21,23 @@ def main(config):
     print("  inverse direction: ", settings["inverse_direction"])
 
     # execute set settings commands
-    print("set settings...")
 
     # adjust hold time
-    if config.hold:
+    if config.hold is not None:
+        print("set hold time...")
         bot.set_hold_time(sec=config.hold)
 
-    # adjust mode and inverse
-    if config.mode or config.inverse:
-        if not config.mode:
+    # adjust mode and inverse (keep the current value of what is not given)
+    if config.mode is not None or config.inverse is not None:
+        if config.mode is None:
             dual = settings["dual_state_mode"]
-        elif config.mode == 'standard':
-            dual = False
-        elif config.mode == 'dual':
-            dual = True
         else:
-            raise ValueError("Unknown config.mode: ", config.mode)
+            dual = config.mode == 'dual'
 
-        if not config.inverse:
-            config.inverse = settings["inverse_direction"]
-        
-        bot.set_mode(dual_state=dual, inverse=config.inverse)
+        inverse = settings["inverse_direction"] if config.inverse is None else config.inverse
+
+        print("set mode... (note: this deletes all timers of the switchbot)")
+        bot.set_mode(dual_state=dual, inverse=inverse)
 
 
 
@@ -52,22 +48,22 @@ if __name__ == "__main__":
     parser.add_argument("--hold", help="press hold seconds of switchbot", type=int)
     mode_choices = ['standard', 'dual']
     parser.add_argument("--mode", help="mode of switchbot", choices=mode_choices)
-    parser.add_argument("--inverse", help="inverse state", nargs=None)
+    parser.add_argument("--inverse", help="inverse direction", action=argparse.BooleanOptionalAction)
     args = parser.parse_args()
     if not args.mac:
         args.mac = input("Enter mac address of switchbot: ")
 
-    if not args.hold:
+    if args.hold is None:
         try:
             args.hold = int(input("Enter hold seconds (skip with enter): "))
         except ValueError:
             pass
-    if not args.mode:
+    if args.mode is None:
         mode = input("Enter switchbot mode [standard/dual] (skip with enter): ")
         if mode in mode_choices:
             args.mode = mode
 
-    if not args.inverse:
+    if args.inverse is None:
         inverse = input("Inverse? [y/n] (skip with enter): ")
         inverse = inverse.lower().strip()
         if inverse == 'y':

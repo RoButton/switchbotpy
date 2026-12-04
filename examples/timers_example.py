@@ -33,7 +33,7 @@ def main(config):
                           min=30)
     try:
         t_id = int(input("Enter timer id: [0,5): "))
-        if t_id >= 5:
+        if not 0 <= t_id < 5:
             raise ValueError()
     
         if t_id >= len(timers):
@@ -55,7 +55,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mac", help="mac address of switchbot")
     parser.add_argument("--password", help="password of switchbot")
-    parser.add_argument("--clear", help="clear all timers in the end")
+    parser.add_argument("--clear", help="clear all timers in the end", action="store_true")
 
     args = parser.parse_args()
     if not args.mac:
