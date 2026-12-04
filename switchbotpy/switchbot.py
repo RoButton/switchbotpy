@@ -5,75 +5,78 @@ Scan and control Switchbots via BLE:
   get battery, get firmware, get hold seconds, get mode, get number of timers)
 - control timers (get and set timers + sync timestamps)
 
-All operations support using a predefined password (configured via the official Switchbot App)
+All operations support password protected bots (password set via the official Switchbot App or Bot.set_password())
 """
 
+import asyncio
 import logging
 import re
 import time
 import zlib
 from binascii import hexlify
-from typing import Any, Dict, List, Tuple
-from uuid import UUID
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
-import pygatt
+from bleak import BleakScanner
+from bleak.backends.scanner import AdvertisementData
+from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from switchbotpy.switchbot_timer import BaseTimer, delete_timer_cmd, parse_timer_cmd
-from switchbotpy.switchbot_util import (ActionStatus, SwitchbotError, handle_notification,
-                            notification_queue)
+from switchbotpy.switchbot_util import ActionStatus, SwitchbotError
 
 
-logging.basicConfig()
-LOG = logging.getLogger('switchbot')
+LOG = logging.getLogger(__name__)
+
+SCAN_TIMEOUT_S = 10.0
+# how long to look for the bot's advertisement before connecting (returns as soon as it is seen)
+FIND_TIMEOUT_S = 10.0
+NOTIFICATION_TIMEOUT_S = 5.0
+
+# UUIDs and advertisement format used when scanning for BLE devices to know which are switchbot bots:
+# Source: https://github.com/OpenWonderLabs/SwitchBotAPI-BLE
+# (uuid 0x0d00 before bot firmware 6.4, 0xfd3d from 6.4 on)
+SWITCHBOT_SERVICE_DATA_UUIDS = ("00000d00-0000-1000-8000-00805f9b34fb", "0000fd3d-0000-1000-8000-00805f9b34fb")
+SWITCHBOT_MODEL_BOT = ord("H")
+
+# commands are written to this characteristic (handle 0x16), the bot answers each with a notification
+COMMAND_UUID = "cba20002-224d-11e6-9fb8-0002a5d5c51b"
+NOTIFY_UUID = "cba20003-224d-11e6-9fb8-0002a5d5c51b"
+
+T = TypeVar("T")
+# send(cmd) writes one command and returns the bot's answer (status already checked)
+Send = Callable[[bytes], Awaitable[bytes]]
+
 
 class Scanner(object):
-    """ Switchbot Scanner class to scan for available switchbots (might require root privileges)"""
+    """Switchbot Scanner class to find switchbot bots in BLE range.
 
-    def __init__(self):
-        self.adapter = pygatt.GATTToolBackend()
+    Scans through bluetoothd (D-Bus, via bleak) and recognises bots by their advertisement,
+    without connecting to any device and without root privileges.
+    """
 
-    def scan(self, known_dict=None) -> List[str]:
-        """Scan for available switchbots"""
-        LOG.info("scanning for bots")
-        try:
-            self.adapter.start()
-            devices = self.adapter.scan()
-        finally:
-            self.adapter.stop()
+    def scan(self, known_dict: Optional[Dict[str, Any]] = None, timeout: float = SCAN_TIMEOUT_S) -> List[str]:
+        """Scan for available switchbot bots and return their mac addresses.
 
-        switchbots = []
+        known_dict: no longer used (checking a device is now cheap, every device is checked),
+        kept for compatibility.
+        """
+        LOG.info("scanning for bots (%.0fs)", timeout)
+        devices = asyncio.run(BleakScanner.discover(timeout=timeout, return_adv=True))
 
-        for device in devices:
-            if known_dict is not None and device['address'] is not None:
-                # mac of device is known
-                # -> don't need to check characteristics to know if device is a switchbot
-                if device['address'] in known_dict:
-                    switchbots.append(device['address'])
-            elif self._is_switchbot(mac=device['address']):
-                 # mac of device is unknown
-                 # -> check characteristics to know if device is a switchbot
-                switchbots.append(device['address'])
+        switchbots = [address.upper() for address, (_, adv) in devices.items() if _is_bot_advertisement(adv)]
 
+        LOG.info("found %d bots among %d BLE devices: %s", len(switchbots), len(devices), switchbots)
         return switchbots
 
-    def _is_switchbot(self, mac: str) -> bool:
-        try:
-            self.adapter.start()
-            device = self.adapter.connect(mac, address_type=pygatt.BLEAddressType.random)
-            characteristics = self.adapter.discover_characteristics(device)
-            device.disconnect()
 
-            uuid1 = UUID("{cba20002-224d-11e6-9fb8-0002a5d5c51b}")
-            uuid2 = UUID("{cba20003-224d-11e6-9fb8-0002a5d5c51b}")
-
-            is_switchbot = uuid1 in characteristics.keys() and  uuid2 in characteristics.keys()
-        except pygatt.exceptions.NotConnectedError:
-            # e.g. if device uses different addressing
-            is_switchbot = False
-        finally:
-            self.adapter.stop()
-
-        return is_switchbot
+def _is_bot_advertisement(adv: AdvertisementData) -> bool:
+    """Whether an advertisement comes from a switchbot bot (and not another switchbot device)."""
+    for uuid in SWITCHBOT_SERVICE_DATA_UUIDS:
+        data = adv.service_data.get(uuid)
+        if data:
+            # first byte: device type in bits 6..0 (bit 7 is not part of it), 'H' = bot
+            return data[0] & 0x7F == SWITCHBOT_MODEL_BOT
+    return False
 
 
 class Bot(object):
@@ -88,204 +91,91 @@ class Bot(object):
         self.mac = mac
         self.name = name
 
-        self.adapter = pygatt.GATTToolBackend()
-        self.device = None
-        self.password = None
-        self.notification_activated = False
+        self.password: Optional[bytes] = None
 
         LOG.info("create bot: id=%d mac=%s name=%s", self.bot_id, self.mac, self.name)
 
-    def press(self):
+    def press(self) -> None:
         """Press the Switchbot in the standard mode (non dual state mode):
             1. Extend arm
             2. Hold for configured number of seconds [see set_hold_time()]
             3. Retract arm
         """
         LOG.info("press bot")
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        self._send(self._cmd(b'\x11', b'\x01'))
 
-            if self.password:
-                cmd = b'\x57\x11' + self.password
-            else:
-                cmd = b'\x57\x01'
-
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
-
-        finally:
-            self.adapter.stop()
-
-
-    def switch(self, switch_on: bool):
+    def switch(self, switch_on: bool) -> None:
         """Switch the state of the Switchbot in the dual state mode:
             (Extend arm or Retract arm)
         """
-
         LOG.info("switch bot on=%s", str(switch_on))
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        self._send(self._cmd(b'\x11', b'\x01') + (b'\x01' if switch_on else b'\x02'))
 
-            if self.password:
-                cmd = b'\x57\x11' + self.password
-            else:
-                cmd = b'\x57\x01'
-
-            if switch_on:
-                cmd += b'\x01'
-            else: # off
-                cmd += b'\x02'
-
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
-
-        finally:
-            self.adapter.stop()
-
-
-    def set_hold_time(self, sec: int):
+    def set_hold_time(self, sec: int) -> None:
         """Set the hold time for the Switchbot in the standard mode (up to one minute)"""
 
         LOG.info("set hold time: %d sec", sec)
         if sec < 0 or sec > 60:
             raise ValueError("hold time must be between [0, 60] seconds")
 
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        self._send(self._cmd(b'\x1f', b'\x0f') + b'\x08' + sec.to_bytes(1, byteorder='big'))
 
-            if self.password:
-                cmd = b'\x57\x1f' + self.password
-            else:
-                cmd = b'\x57\x0f'
-
-            cmd += b'\x08' + sec.to_bytes(1, byteorder='big')
-
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
-
-        finally:
-            self.adapter.stop()
-
-    def get_timer(self, idx: int) -> Tuple[BaseTimer, int]:
+    def get_timer(self, idx: int) -> Tuple[Optional[BaseTimer], int]:
         """Get all the configured timers of the Switchbot."""
 
         LOG.info("get timer: %d", idx)
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        timer_id = (idx * 16 + 3).to_bytes(1, byteorder='big')
+        value = self._send(self._cmd(b'\x18', b'\x08') + timer_id)
+        return parse_timer_cmd(value)
 
-            if self.password:
-                cmd = b'\x57\x18' + self.password
-            else:
-                cmd = b'\x57\x08'
+    def set_timer(self, timer: BaseTimer, idx: int, num_timer: int, sync_time: bool = True) -> None:
+        """Configure Switchbot timer.
 
-            timer_id = (idx * 16 + 3).to_bytes(1, byteorder='big')
-            cmd += timer_id
-
-            # trigger and wait for notification
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
-
-            # parse result
-            timer, num_timer = parse_timer_cmd(value)
-
-        finally:
-            self.adapter.stop()
-
-        return timer, num_timer
-
-    def set_timer(self, timer: BaseTimer, idx: int, num_timer: int):
-        """Configure Switchbot timer."""
+        sync_time: also set the bot's clock (in the same connection), timers fire by that clock.
+        """
 
         LOG.info("set timer: %d", idx)
         if idx < 0 or idx > 4 or num_timer <= idx or num_timer < 1 or num_timer > 5:
             raise ValueError("Illegal Timer Idx or Number of Timers")
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
 
-            if self.password:
-                cmd = b'\x57\x19' + self.password
-            else:
-                cmd = b'\x57\x09'
+        cmds = []
+        if sync_time:
+            cmds.append(self._timestamp_cmd())
+        cmds.append(self._cmd(b'\x19', b'\x09') + timer.to_cmd(idx=idx, num_timer=num_timer))
+        self._send_all(cmds)
 
-            cmd += timer.to_cmd(idx=idx, num_timer=num_timer)
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
+    def set_timers(self, timers: Sequence[BaseTimer], sync_time: bool = True) -> None:
+        """Configure multiple Switchbot timers (replaces all timers on the bot).
 
-        finally:
-            self.adapter.stop()
-
-
-    def set_timers(self, timers: List[BaseTimer]):
-        """Configure multiple Switchbot timers."""
+        sync_time: also set the bot's clock (in the same connection), timers fire by that clock.
+        """
 
         LOG.info("set timers")
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        cmd_base = self._cmd(b'\x19', b'\x09')
+        num_timer = len(timers)
+        cmds = []
+        if sync_time:
+            cmds.append(self._timestamp_cmd())
+        cmds += [cmd_base + timer.to_cmd(idx=i, num_timer=num_timer) for i, timer in enumerate(timers)]
+        # the bot has 5 timer slots: delete the ones not used anymore
+        max_timers = 5
+        cmds += [cmd_base + delete_timer_cmd(idx=i, num_timer=num_timer) for i in range(num_timer, max_timers)]
+        self._send_all(cmds)
 
-            if self.password:
-                cmd_base = b'\x57\x19' + self.password
-            else:
-                cmd_base = b'\x57\x09'
-
-            num_timer = len(timers)
-            for i, timer in enumerate(timers):
-                cmd = cmd_base
-                cmd += timer.to_cmd(idx=i, num_timer=num_timer)
-                value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-                self._handle_switchbot_status_msg(value=value)
-
-            for i in range(num_timer, 5):
-                cmd = cmd_base
-                cmd += delete_timer_cmd(idx=i, num_timer=num_timer)
-                value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-                self._handle_switchbot_status_msg(value=value)
-
-        finally:
-            self.adapter.stop()
-
-
-    def set_current_timestamp(self):
-        """Sync the timestamps for the timers."""
+    def set_current_timestamp(self) -> None:
+        """Sync the bot's clock with this computer's local time (the timers fire by the bot's clock)."""
 
         LOG.info("setting current timestamp")
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        self._send(self._timestamp_cmd())
 
-            if self.password:
-                cmd_base = b'\x57\x19' + self.password
-            else:
-                cmd_base = b'\x57\x09'
+    def _timestamp_cmd(self) -> bytes:
+        """command to set the bot's clock: local time as seconds since the epoch, 8 bytes"""
+        time_sec_utc = time.time()
+        offset = time.localtime(time_sec_utc).tm_gmtoff
+        timestamp = int(time_sec_utc + offset)
+        return self._cmd(b'\x19', b'\x09') + b'\x01' + timestamp.to_bytes(8, byteorder='big')
 
-            time_sec_utc = time.time()
-            time_local = time.localtime(time_sec_utc)
-            offset = time_local.tm_gmtoff
-            timestamp = int(time_sec_utc + offset)
-
-            cmd = cmd_base + b'\x01'
-            cmd += timestamp.to_bytes(8, byteorder='big')
-
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
-
-        finally:
-            self.adapter.stop()
-
-
-    def set_mode(self, dual_state: bool, inverse: bool):
+    def set_mode(self, dual_state: bool, inverse: bool) -> None:
         """Change the switchbot mode:
             Standard Mode:  press() -> Extend / Hold / Retract arm
             Dual State Mode: 1. Extend arm with switch(on=True) 2. Retract arm with switch(on=False)
@@ -296,33 +186,15 @@ class Bot(object):
 
         # delete all timers
         # -> because if dual_state changes, then also action of timer needs to change
-        self.set_timers(timers=[])
+        self.set_timers(timers=[], sync_time=False)
 
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        config = 0
+        if dual_state:
+            config += 16
+        if inverse:
+            config += 1
 
-            if self.password:
-                cmd_base = b'\x57\x13' + self.password
-            else:
-                cmd_base = b'\x57\x03'
-
-            cmd = cmd_base + b'\x64'
-
-            config = 0
-            if dual_state:
-                config += 16
-            if inverse:
-                config += 1
-
-            cmd += config.to_bytes(1, byteorder='big')
-
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
-
-        finally:
-            self.adapter.stop()
+        self._send(self._cmd(b'\x13', b'\x03') + b'\x64' + config.to_bytes(1, byteorder='big'))
 
     def get_settings(self) -> Dict[str, Any]:
         """
@@ -330,131 +202,139 @@ class Bot(object):
         mode (standard / dual state), inverse mode, hold seconds)"""
 
         LOG.info("get settings")
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        value = self._send(self._cmd(b'\x12', b'\x02'))
 
-            if self.password:
-                cmd = b'\x57\x12' + self.password
-            else:
-                cmd = b'\x57\x02'
-
-            # trigger and wait for notification
-            value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-            self._handle_switchbot_status_msg(value=value)
-
-            # parse result
-            settings = {}
-
-            settings["battery"] = value[1]
-            settings["firmware"] = value[2] / 10.0
-
-            settings["n_timers"] = value[8]
-            settings["dual_state_mode"] = bool(value[9] & 16)
-            settings["inverse_direction"] = bool(value[9] & 1)
-            settings["hold_seconds"] = value[10]
-
-        finally:
-            self.adapter.stop()
-
+        settings: Dict[str, Any] = {}
+        settings["battery"] = value[1]
+        settings["firmware"] = value[2] / 10.0
+        settings["n_timers"] = value[8]
+        settings["dual_state_mode"] = bool(value[9] & 16)
+        settings["inverse_direction"] = bool(value[9] & 1)
+        settings["hold_seconds"] = value[10]
         return settings
 
     def get_timers(self, n_timers: int = 5) -> List[BaseTimer]:
         """Get the configured Switchbot timers"""
 
         LOG.info("get timers")
-        try:
-            self.adapter.start()
-            self._connect()
-            self._activate_notifications()
+        base_cmd = self._cmd(b'\x18', b'\x08')
 
-            if self.password:
-                base_cmd = b'\x57\x18' + self.password
-            else:
-                base_cmd = b'\x57\x08'
-
+        async def run(send: Send) -> List[BaseTimer]:
             timers = []
-
             for i in range(0, n_timers):
                 timer_id = (i * 16 + 3).to_bytes(1, byteorder='big')
-                cmd = base_cmd + timer_id
-
-                # trigger and wait for notification
-                value = self._write_cmd_and_wait_for_notification(handle=0x16, cmd=cmd)
-                self._handle_switchbot_status_msg(value=value)
-
-                # parse result
-                timer, _ = parse_timer_cmd(value)
-
+                timer, _ = parse_timer_cmd(await send(base_cmd + timer_id))
                 if timer is None:
                     # timer not set => all later also not set
                     break
-
-                # add to timers
                 timers.append(timer)
+            return timers
 
-        finally:
-            self.adapter.stop()
+        return self._session(run)
 
-        return timers
-
-    def encrypted(self, password: str):
+    def encrypted(self, password: str) -> None:
         """The Switchbot is configured with this password."""
 
+        if not password:
+            raise ValueError("password must not be empty")
         LOG.info("use encrypted communication")
-        data = password.encode()
-        crc = zlib.crc32(data)
-        self.password = crc.to_bytes(4, 'big')
+        self.password = _password_crc(password)
 
-    def _connect(self):
+    def set_password(self, new_password: Optional[str]) -> None:
+        """Set, change or remove (new_password=None) the password on the bot.
+
+        To change or remove an existing password, call encrypted() with the current password first.
+        On success, this bot instance uses the new password for all further commands.
+
+        Not in the official SwitchBot BLE docs: the command (0x07, payload 01 04 <crc32 new>, with
+        the current password prepended if set) comes from the reverse engineered python-switchbot-ble
+        library (https://python-switchbot-ble.readthedocs.io), the meaning of 01 04 is unknown.
+        Tested on a bot with firmware 4.9 (set, then wrong / no password rejected).
+        """
+        if new_password is None:
+            if not self.password:
+                raise ValueError("no password set: call encrypted() with the current password first")
+            LOG.info("remove password")
+            # with a password set, the header byte is 0x17 either way; without a new crc it clears
+            self._send(self._cmd(b'\x17', b'\x07'))
+            self.password = None
+            return
+
+        if not new_password:
+            raise ValueError("password must not be empty (use None to remove it)")
+
+        LOG.info("%s password", "change" if self.password else "set")
+        new_crc = _password_crc(new_password)
+        self._send(self._cmd(b'\x17', b'\x07') + b'\x01\x04' + new_crc)
+        self.password = new_crc
+
+    def _cmd(self, encrypted_cmd: bytes, plain_cmd: bytes) -> bytes:
+        """command prefix, with the password (crc32) if the bot is encrypted"""
+        if self.password:
+            return b'\x57' + encrypted_cmd + self.password
+        return b'\x57' + plain_cmd
+
+    def _send_all(self, cmds: List[bytes]) -> None:
+        """connect once and send all commands in order"""
+        async def run(send: Send) -> None:
+            for cmd in cmds:
+                await send(cmd)
+        self._session(run)
+
+    def _send(self, cmd: bytes) -> bytes:
+        """connect, send a single command, return the bot's answer"""
+        async def run(send: Send) -> bytes:
+            return await send(cmd)
+        return self._session(run)
+
+    def _session(self, run: Callable[[Send], Awaitable[T]]) -> T:
+        """run(send) within one BLE connection to the bot"""
+        return asyncio.run(self._run_connected(run))
+
+    async def _run_connected(self, run: Callable[[Send], Awaitable[T]]) -> T:
+        # bluez only connects to devices it has seen advertising: look for the bot first
+        device = await BleakScanner.find_device_by_address(self.mac, timeout=FIND_TIMEOUT_S)
+        if device is None:
+            raise SwitchbotError(message="switchbot not found (out of range or turned off)",
+                                 switchbot_action_status=ActionStatus.unable_connect)
+
+        notifications: asyncio.Queue[bytes] = asyncio.Queue()
+
         try:
-            self.device = self.adapter.connect(self.mac, address_type=pygatt.BLEAddressType.random)
-        except pygatt.BLEError:
-            LOG.exception("pygatt: failed to connect to ble device")
-            raise SwitchbotError(message="communication with ble device failed")
+            # retries transient connect failures (with backoff), common with bluez
+            client = await establish_connection(BleakClientWithServiceCache, device, self.name)
+            try:
+                await client.start_notify(NOTIFY_UUID, lambda _, data: notifications.put_nowait(bytes(data)))
 
-    def _activate_notifications(self):
-        uuid = "cba20003-224d-11e6-9fb8-0002a5d5c51b"
-        try:
-            self.device.subscribe(uuid, callback=handle_notification)
-            self.notification_activated = True
-        except pygatt.BLEError:
-            LOG.exception("pygatt: failed to activate notifications")
-            raise SwitchbotError(message="communication with ble device failed")
+                async def send(cmd: bytes) -> bytes:
+                    LOG.debug("cmd: %s", hexlify(cmd))
+                    await client.write_gatt_char(COMMAND_UUID, cmd, response=True)
+                    try:
+                        value = await asyncio.wait_for(notifications.get(), NOTIFICATION_TIMEOUT_S)
+                    except asyncio.TimeoutError:
+                        raise SwitchbotError(message=ActionStatus.unable_resp.msg(),
+                                             switchbot_action_status=ActionStatus.unable_resp)
+                    LOG.debug("cmd: %s notification: %s", hexlify(cmd), hexlify(value))
+                    _check_status(value)
+                    return value
 
-    def _write_cmd_and_wait_for_notification(self, handle, cmd, notification_timeout_sec=5):
-        """
-        utility method to write a command to the handle and wait for a notification,
-        (requires that notifications are activated)
-        """
-        if not self.notification_activated:
-            raise ValueError("notifications must be activated")
-        LOG.debug("handle: %s cmd: %s", str(hex(handle)), str(hexlify(cmd)))
+                return await run(send)
+            finally:
+                await client.disconnect()
 
-        try:
-            # trigger the notification
-            self.device.char_write_handle(handle=handle, value=cmd)
-
-            # wait for notification to return
-            _, value = notification_queue.get(timeout=notification_timeout_sec)
-
-        except pygatt.BLEError:
-            LOG.exception("pygatt: failed to write cmd and wait for notification")
-            raise SwitchbotError(message="communication with ble device failed")
+        except (BleakError, asyncio.TimeoutError) as e:
+            LOG.exception("bleak: communication with %s failed", self.mac)
+            raise SwitchbotError(message="communication with ble device failed",
+                                 switchbot_action_status=ActionStatus.unable_connect) from e
 
 
-        LOG.debug("handle: %s cmd: %s notification: %s",
-                  str(hex(handle)), str(hexlify(cmd)), str(hexlify(value)))
-        return value
+def _password_crc(password: str) -> bytes:
+    """the bot is given the crc32 of the password (4 bytes), not the password itself"""
+    return zlib.crc32(password.encode()).to_bytes(4, 'big')
 
-    def _handle_switchbot_status_msg(self, value: bytearray):
-        """
-        checks the status code of the value and raises an exception if the action did not complete
-        """
 
-        status = value[0]
-        action_status = ActionStatus(status)
-
-        if action_status is not ActionStatus.complete:
-            raise SwitchbotError(message=action_status.msg(), switchbot_action_status=action_status)
+def _check_status(value: bytes) -> None:
+    """raises an exception if the bot's answer does not report a completed action"""
+    action_status = ActionStatus(value[0])
+    if action_status is not ActionStatus.complete:
+        raise SwitchbotError(message=action_status.msg(), switchbot_action_status=action_status)

@@ -1,9 +1,9 @@
 from enum import Enum
 from abc import ABC
-from typing import List
+from typing import Any, Dict, List, Optional, Tuple
 
 
-def parse_timer_cmd(val: bytes):
+def parse_timer_cmd(val: bytes) -> Tuple[Optional['BaseTimer'], int]:
 
     num_timer = val[1]
     weekdays = _from_byte_to_iso_weekdays(val[3])
@@ -23,11 +23,12 @@ def parse_timer_cmd(val: bytes):
         repeat = (val[6] & 240) | ((val[7] & 240) >> 4)
         weekdays = _from_byte_to_iso_weekdays(repeat)
 
+    timer: Optional[BaseTimer]
     if not enabled and hour == 0 and minutes == 0 and interval_timer_sum == 0 and interval_hour == 0 and interval_min == 0:
         timer = None # timer not set
     elif interval_mode:
         timer = IntervalTimer(enabled=enabled, 
-                                mode=interval_mode, 
+                                mode=Mode(interval_mode), 
                                 action=Action(action), 
                                 timer_sum=interval_timer_sum,
                                 hour=interval_hour,
@@ -37,7 +38,7 @@ def parse_timer_cmd(val: bytes):
 
     return timer, num_timer
 
-def delete_timer_cmd(idx: int, num_timer: int):
+def delete_timer_cmd(idx: int, num_timer: int) -> bytes:
 
     # \x03 for 0'th timer, \x13 for 1st timer, \x23 for 2nd timer
     cmd = _to_byte(idx*16+3)
@@ -52,10 +53,10 @@ def delete_timer_cmd(idx: int, num_timer: int):
 
    
 
-def _to_byte(value: int):
+def _to_byte(value: int) -> bytes:
     return value.to_bytes(1, byteorder='big')
 
-def _from_iso_weekdays_to_byte(weekdays: List[int]):
+def _from_iso_weekdays_to_byte(weekdays: List[int]) -> bytes:
     
     val = 0
     for day in weekdays:
@@ -66,8 +67,8 @@ def _from_iso_weekdays_to_byte(weekdays: List[int]):
         
     return _to_byte(val)
 
-def _from_byte_to_iso_weekdays(val: bytes):
-    weekdays = []
+def _from_byte_to_iso_weekdays(val: int) -> List[int]:
+    weekdays: List[int] = []
     if val & 1:  weekdays += [1] # Monday
     if val & 2:  weekdays += [2] # Tuesday
     if val & 4:  weekdays += [3] # Wednesday
@@ -91,21 +92,22 @@ class Mode(Enum):
 
 class BaseTimer(ABC):  
 
-    def __init__(self, enabled:bool=None, weekdays:List[int]=None, hour:int=None, min:int=None, mode:Mode=None, action:Action=None, interval_timer_sum:int=None, interval_hour:int=None, interval_min:int=None):
-        self.enabled = enabled 
-        self.weekdays = weekdays
-        self.hour = hour if hour else 0
-        self.min = min if min else 0
+    def __init__(self, *, mode: Mode, action: Action, enabled: bool = False, weekdays: Optional[List[int]] = None,
+                 hour: int = 0, min: int = 0, interval_timer_sum: int = 0, interval_hour: int = 0, interval_min: int = 0):
+        self.enabled = enabled
+        self.weekdays = weekdays if weekdays is not None else []
+        self.hour = hour
+        self.min = min
         self.mode = mode
         self.action = action
-        self.interval_timer_sum = interval_timer_sum if interval_timer_sum else 0
-        self.interval_hour = interval_hour if interval_hour else 0
-        self.interval_min = interval_min if interval_min else 0
+        self.interval_timer_sum = interval_timer_sum
+        self.interval_hour = interval_hour
+        self.interval_min = interval_min
 
         super().__init__()
 
 
-    def to_cmd(self, idx: int, num_timer: int):
+    def to_cmd(self, idx: int, num_timer: int) -> bytes:
 
         if idx < 0 or idx >= num_timer or num_timer > 5:
             raise ValueError("Illegal Argument: Support for max 5 timers and idx must be < num_timer")
@@ -151,7 +153,7 @@ class BaseTimer(ABC):
 
         return cmd
 
-    def to_dict(self, timer_id=None):
+    def to_dict(self, timer_id: Optional[int] = None) -> Dict[str, Any]:
         raise NotImplementedError()
         
 
@@ -161,8 +163,8 @@ class StandardTimer(BaseTimer):
     def __init__(self, enabled: bool, weekdays: List[int], hour: int, min: int, action: Action):
         BaseTimer.__init__(self, mode=Mode.standard, action=action, enabled=enabled, weekdays=weekdays, hour=hour, min=min)
 
-    def to_dict(self, timer_id=None):
-        d = {}
+    def to_dict(self, timer_id: Optional[int] = None) -> Dict[str, Any]:
+        d: Dict[str, Any] = {}
         if timer_id is not None:
             d['id'] = timer_id
         d['mode'] = self.mode.name
@@ -178,8 +180,8 @@ class IntervalTimer(BaseTimer):
     def __init__(self, enabled: bool, mode: Mode, action: Action, timer_sum: int, hour: int, min: int):
         BaseTimer.__init__(self, enabled=enabled, mode=mode, action=action, interval_timer_sum=timer_sum, interval_hour=hour, interval_min=min)
     
-    def to_dict(self, timer_id=None):
-        d = {}
+    def to_dict(self, timer_id: Optional[int] = None) -> Dict[str, Any]:
+        d: Dict[str, Any] = {}
         if timer_id is not None:
             d['id'] = timer_id
         d['mode'] = self.mode.name

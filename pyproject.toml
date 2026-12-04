@@ -1,23 +1,53 @@
-[tool.poetry]
+[project]
 name = "switchbotpy"
-version = "0.1.9"
+version = "0.2.0"
 description = "An API for Switchbots that allows to control actions, settings and timers (also password protected)"
-authors = ["Nicolas Küchler <nico.kuechler@protonmail.com>"]
+authors = [{ name = "Nicolas Küchler" }]
 readme = "README.md"
 license = "MIT"
-keywords = ["Switchbot", "Ble", "Button", "Actions", "Settings", "Timers"]
-classifiers=[
-    'Development Status :: 3 - Alpha',
-    'License :: OSI Approved :: MIT License',
-    'Programming Language :: Python',
+license-files = ["LICENSE"]
+keywords = ["Switchbot", "BLE", "Bluetooth", "Button", "Actions", "Settings", "Timers"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Home Automation",
+    "Typing :: Typed",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "bleak>=3.0.2,<4",
+    "bleak-retry-connector>=4.7,<5",
 ]
 
-[tool.poetry.dependencies]
-python = "^3.6"
-pygatt = "^4.0.5"
-pexpect = "^4.8.0"
-
+[project.urls]
+Homepage = "https://github.com/RoButton/switchbotpy"
+Issues = "https://github.com/RoButton/switchbotpy/issues"
 
 [build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+requires = ["uv_build>=0.13.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# flat layout: the package is ./switchbotpy (not src/switchbotpy)
+module-root = ""
+
+[tool.mypy]
+files = ["switchbotpy", "tests"]
+strict = true
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
