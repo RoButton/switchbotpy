@@ -30,6 +30,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/RoButton/switchbotpy"
 Issues = "https://github.com/RoButton/switchbotpy/issues"
+Changelog = "https://github.com/RoButton/switchbotpy/blob/master/CHANGELOG.md"
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14"]

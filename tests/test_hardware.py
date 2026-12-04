@@ -43,11 +43,13 @@ def test_hold_time(bot: Bot, confirm: Confirm) -> None:
 
 
 def test_inverse_direction(bot: Bot, confirm: Confirm) -> None:
-    bot.set_mode(dual_state=False, inverse=True)
+    bot.set_mode(dual_state=True, inverse=True)
     settings = bot.get_settings()
-    assert settings["inverse_direction"] and not settings["dual_state_mode"]
-    bot.press()
-    confirm("Did the arm move in the opposite direction than in the press test?")
+    assert settings["inverse_direction"] and settings["dual_state_mode"]
+    bot.switch(False)
+    confirm("Inverse: switch OFF. Did the arm extend and stay there?")
+    bot.switch(True)
+    confirm("Inverse: switch ON. Did the arm retract?")
     bot.set_mode(dual_state=False, inverse=False)
 
 

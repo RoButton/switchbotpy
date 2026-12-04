@@ -178,8 +178,10 @@ class Bot(object):
     def set_mode(self, dual_state: bool, inverse: bool) -> None:
         """Change the switchbot mode:
             Standard Mode:  press() -> Extend / Hold / Retract arm
-            Dual State Mode: 1. Extend arm with switch(on=True) 2. Retract arm with switch(on=False)
-            Inverse: The Arm is extended by default and retracts on press()
+            Dual State Mode: 1. Extend arm with switch(switch_on=True) 2. Retract arm with switch(switch_on=False)
+            Inverse: swaps on / off in dual state mode (switch_on=True retracts, False extends the arm),
+                no effect on press()
+        (all timers of the bot are deleted)
         """
         LOG.info("setting mode: dual_state=%s  inverse=%s", str(dual_state), str(inverse))
         LOG.info("  resetting all timers")
