@@ -35,12 +35,8 @@ Issues = "https://github.com/RoButton/switchbotpy/issues"
 requires = ["uv_build>=0.13.8,<0.14"]
 build-backend = "uv_build"
 
-[tool.uv.build-backend]
-# flat layout: the package is ./switchbotpy (not src/switchbotpy)
-module-root = ""
-
 [tool.mypy]
-files = ["switchbotpy", "tests"]
+files = ["src/switchbotpy", "tests"]
 strict = true
 
 [dependency-groups]
